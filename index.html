@@ -3,6 +3,9 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- Seguridad: solo se cargan cosas de esta web y solo se habla con jsonblob.com -->
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self' https://jsonblob.com https://*.jsonblob.com; manifest-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+    <meta name="referrer" content="no-referrer">
     <meta name="theme-color" content="#0f172a">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -101,7 +104,7 @@
                 },
                 get,
                 // Lee lo último, fusiona y escribe (no hay transacciones: la fusión evita pisar gastos)
-                sync: async (key, mergeFn) => { const merged = mergeFn(await get(key)); await put(key, merged); return merged; },
+                sync: async (key, mergeFn) => { const merged = await mergeFn(await get(key)); await put(key, merged); return merged; },
                 // No hay tiempo real: consulta cada 15 s con la app abierta, y al volver a ella
                 watch: (key, cb) => {
                     let last = null;
@@ -120,7 +123,7 @@
     <script>
         // --- State Management ---
         let state = {
-            projects: JSON.parse(localStorage.getItem('splitit_projects')) || [],
+            projects: (() => { try { const v = JSON.parse(localStorage.getItem('splitit_projects')); return Array.isArray(v) ? v : []; } catch (e) { return []; } })(),
             currentProjectId: null,
             view: 'project-list' // 'project-list', 'project-detail'
         };
@@ -141,6 +144,45 @@
         // --- IDs y normalización ---
         // ID poco propenso a colisiones entre dispositivos (para que dos móviles no generen el mismo)
         const newId = () => Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+
+        // --- Seguridad: todo texto que venga de personas (o de la nube) se "escapa" antes de pintarlo ---
+        // Así un nombre o concepto con código (<img onerror=...>) se ve como texto y nunca se ejecuta.
+        const esc = (v) => String(v == null ? '' : v).replace(/[&<>"'`]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' }[c]));
+        // Para meter un valor como argumento de un onclick="..." sin que pueda romperlo
+        const jsArg = (v) => esc(JSON.stringify(String(v == null ? '' : v)));
+
+        // --- Seguridad: lo que llega de fuera (nube, enlace, código) se valida antes de usarlo ---
+        const LIM = { name: 120, person: 60, concept: 200, people: 100, expenses: 5000, id: 80 };
+        const cleanStr = (v, max) => (typeof v === 'string' || typeof v === 'number') ? String(v).slice(0, max) : '';
+        const cleanNames = (arr) => {
+            const out = [];
+            (Array.isArray(arr) ? arr : []).forEach(n => { const t = cleanStr(n, LIM.person).trim(); if (t && !out.includes(t)) out.push(t); });
+            return out.slice(0, LIM.people);
+        };
+        const cleanDate = (d) => (typeof d === 'string' && /^\d{4}-\d{2}-\d{2}/.test(d)) ? d.slice(0, 10) : new Date().toISOString().split('T')[0];
+        const cleanTime = (t) => { const n = Number(t); return Number.isFinite(n) && n >= 0 ? n : 0; };
+        const sanitizeProject = (p) => {
+            if (!p || typeof p !== 'object') throw new Error('formato');
+            const id = cleanStr(p.id, LIM.id);
+            if (!id) throw new Error('formato');
+            const expenses = [];
+            (Array.isArray(p.expenses) ? p.expenses : []).slice(0, LIM.expenses).forEach(e => {
+                if (!e || typeof e !== 'object') return;
+                const eid = cleanStr(e.id, LIM.id);
+                const amount = Number(e.amount);
+                const paidBy = cleanStr(e.paidBy, LIM.person).trim();
+                const splitAmong = cleanNames(e.splitAmong);
+                // Un gasto sin id, sin importe válido, sin pagador o sin nadie entre quien repartir se descarta
+                if (!eid || !Number.isFinite(amount) || amount < 0 || amount > 1e9 || !paidBy || !splitAmong.length) return;
+                expenses.push({ id: eid, concept: cleanStr(e.concept, LIM.concept), amount, date: cleanDate(e.date), paidBy, splitAmong, updatedAt: cleanTime(e.updatedAt) });
+            });
+            const tombs = [];
+            (Array.isArray(p.deletedExpenseIds) ? p.deletedExpenseIds : []).forEach(t => {
+                const tid = t && cleanStr(t.id, LIM.id);
+                if (tid) tombs.push({ id: tid, deletedAt: cleanTime(t.deletedAt) });
+            });
+            return { id, name: cleanStr(p.name, LIM.name).trim() || 'Viaje', participants: cleanNames(p.participants), expenses, deletedExpenseIds: tombs };
+        };
 
         // Asegura que cada proyecto/gasto tiene los campos nuevos (para archivos antiguos)
         const normalizeProject = (p) => {
@@ -170,11 +212,11 @@
             e: (project.expenses || []).map(x => [x.id, x.concept, x.amount, x.date, x.paidBy, x.splitAmong, x.updatedAt || 0]),
             x: (project.deletedExpenseIds || []).map(t => [t.id, t.deletedAt])
         });
-        const compactToProject = (o) => normalizeProject({
+        const compactToProject = (o) => { if (!o || typeof o !== 'object') throw new Error('formato'); return sanitizeProject({
             id: o.id, name: o.n, participants: o.P || [],
-            expenses: (o.e || []).map(a => ({ id: a[0], concept: a[1], amount: a[2], date: a[3], paidBy: a[4], splitAmong: a[5], updatedAt: a[6] || 0 })),
-            deletedExpenseIds: (o.x || []).map(a => ({ id: a[0], deletedAt: a[1] }))
-        });
+            expenses: (Array.isArray(o.e) ? o.e : []).filter(Array.isArray).map(a => ({ id: a[0], concept: a[1], amount: a[2], date: a[3], paidBy: a[4], splitAmong: a[5], updatedAt: a[6] || 0 })),
+            deletedExpenseIds: (Array.isArray(o.x) ? o.x : []).map(a => Array.isArray(a) ? ({ id: a[0], deletedAt: a[1] }) : null).filter(Boolean)
+        }); };
 
         // --- Codigo OFFLINE (largo): lleva los datos dentro, sin servidor ---
         const encodeTrip = (project) => 'SPLITIT2:' + LZString.compressToEncodedURIComponent(JSON.stringify(buildCompact(project)));
@@ -184,7 +226,7 @@
                 return compactToProject(JSON.parse(LZString.decompressFromEncodedURIComponent(c.slice(9))));
             }
             const raw = c.replace(/^SPLITIT1:/, '');
-            return normalizeProject(JSON.parse(decodeURIComponent(escape(atob(raw)))));
+            return sanitizeProject(JSON.parse(decodeURIComponent(escape(atob(raw)))));
         };
 
         // --- Codigo CORTO (nube): sube los datos a jsonblob.com y devuelve una "llave" corta ---
@@ -206,6 +248,7 @@
         };
         const fetchTripByCode = async (code) => {
             const id = (code || '').trim().split('.').pop();
+            if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) throw new Error('código no válido');
             const res = await fetch(CLOUD_BASE + '/' + id, { headers: { 'Accept': 'application/json' } });
             if (!res.ok) throw new Error('fetch ' + res.status);
             return compactToProject(await res.json());
@@ -229,13 +272,13 @@
             });
 
             // Unión de tumbas, quedándonos con el borrado más reciente por id
-            const tombMap = {};
+            const tombMap = Object.create(null);
             [...(local.deletedExpenseIds || []), ...(incoming.deletedExpenseIds || [])].forEach(t => {
                 if (!tombMap[t.id] || t.deletedAt > tombMap[t.id]) tombMap[t.id] = t.deletedAt;
             });
 
             // Unión de gastos por id, quedándonos con la versión más reciente
-            const expMap = {};
+            const expMap = Object.create(null);
             [...(local.expenses || []), ...(incoming.expenses || [])].forEach(e => {
                 const prev = expMap[e.id];
                 if (!prev || (e.updatedAt || 0) > (prev.updatedAt || 0)) expMap[e.id] = e;
@@ -259,7 +302,7 @@
 
         // --- Core Logic: Debt Simplification ---
         const calculateBalances = (project) => {
-            const balances = {};
+            const balances = Object.create(null);
             project.participants.forEach(p => balances[p] = 0);
             // Por si un gasto importado trae un nombre que aún no está en participantes
             project.expenses.forEach(exp => {
@@ -318,7 +361,38 @@
         const cloudOn = () => !!(window.cloud);
         const watchers = {};
         const newCloudKey = () => Array.from(crypto.getRandomValues(new Uint8Array(15))).map(b => 'abcdefghijkmnpqrstuvwxyz23456789'[b % 32]).join('');
-        const parseRemote = (txt) => compactToProject(JSON.parse(txt));
+        // --- Cifrado de extremo a extremo (AES-GCM) ---
+        // La llave va SOLO en el enlace que os pasáis; jsonblob guarda un texto ilegible.
+        // Si alguien manipula el blob sin la llave, el descifrado falla y se ignora (no toca tus gastos).
+        const b64u = {
+            enc: (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''),
+            dec: (str) => { const b = atob(String(str).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from(b, c => c.charCodeAt(0)); }
+        };
+        const newCryptoKey = () => b64u.enc(crypto.getRandomValues(new Uint8Array(32)));
+        const importKey = (k) => crypto.subtle.importKey('raw', b64u.dec(k), 'AES-GCM', false, ['encrypt', 'decrypt']);
+        const encryptTxt = async (txt, k) => {
+            const iv = crypto.getRandomValues(new Uint8Array(12));
+            const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await importKey(k), new TextEncoder().encode(txt));
+            return 'E1:' + b64u.enc(iv) + '.' + b64u.enc(ct);
+        };
+        const decryptTxt = async (txt, k) => {
+            const [iv, ct] = txt.slice(3).split('.');
+            const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64u.dec(iv) }, await importKey(k), b64u.dec(ct));
+            return new TextDecoder().decode(pt);
+        };
+        // Lee lo que hay en la nube. Un viaje cifrado nunca acepta datos sin cifrar (evita que alguien los cuele).
+        const parseRemote = async (txt, cryptoKey) => {
+            if (cryptoKey) {
+                if (typeof txt !== 'string' || !txt.startsWith('E1:')) throw new Error('datos no cifrados');
+                txt = await decryptTxt(txt, cryptoKey);
+            } else if (typeof txt === 'string' && txt.startsWith('E1:')) throw new Error('falta la llave');
+            return compactToProject(JSON.parse(txt));
+        };
+        const serializeRemote = async (project, cryptoKey) => {
+            const txt = JSON.stringify(buildCompact(project));
+            return cryptoKey ? encryptTxt(txt, cryptoKey) : txt;
+        };
+        const keepCloud = (target, src) => { target.cloudKey = src.cloudKey; if (src.cryptoKey) target.cryptoKey = src.cryptoKey; return target; };
         const replaceProject = (p) => {
             const i = state.projects.findIndex(x => x.id === p.id);
             if (i === -1) state.projects.push(p); else state.projects[i] = p;
@@ -327,15 +401,18 @@
         const pushCloud = async (project) => {
             if (!cloudOn()) return;
             const key = project.cloudKey;
+            const ck = project.cryptoKey;
             try {
                 await window.cloud.ready;
-                const mergedTxt = await window.cloud.sync(key, (remoteTxt) => {
+                const mergedTxt = await window.cloud.sync(key, async (remoteTxt) => {
                     const local = state.projects.find(x => x.cloudKey === key) || project;
-                    const merged = remoteTxt ? mergeProjects(local, parseRemote(remoteTxt)).merged : local;
-                    return JSON.stringify(buildCompact(merged));
+                    let remote = null;
+                    // Si lo de la nube no se puede leer (dañado o manipulado), se sobrescribe con lo nuestro
+                    if (remoteTxt) { try { remote = await parseRemote(remoteTxt, ck); } catch (e) { console.warn('Nube ilegible, se reescribe', e); } }
+                    const merged = remote ? mergeProjects(local, remote).merged : local;
+                    return serializeRemote(merged, ck);
                 });
-                const merged = parseRemote(mergedTxt);
-                merged.cloudKey = key;
+                const merged = keepCloud(await parseRemote(mergedTxt, ck), project);
                 replaceProject(merged);
                 saveLocal();
             } catch (e) {
@@ -346,11 +423,13 @@
         // Escucha cambios del otro dispositivo
         const watchProject = (key) => {
             if (!cloudOn() || watchers[key]) return;
-            watchers[key] = window.cloud.watch(key, (remoteTxt) => {
+            watchers[key] = window.cloud.watch(key, async (remoteTxt) => {
                 const local = state.projects.find(x => x.cloudKey === key);
                 if (!local) return;
-                const { merged, added } = mergeProjects(normalizeProject(local), parseRemote(remoteTxt));
-                merged.cloudKey = key;
+                let remote;
+                try { remote = await parseRemote(remoteTxt, local.cryptoKey); } catch (e) { console.warn('Nube ilegible, se ignora', e); return; }
+                const { merged, added } = mergeProjects(normalizeProject(local), remote);
+                keepCloud(merged, local);
                 const before = JSON.stringify(buildCompact(local));
                 if (before === JSON.stringify(buildCompact(merged))) return;
                 replaceProject(merged);
@@ -429,7 +508,7 @@
                     div.onclick = () => setView('project-detail', project.id);
                     div.innerHTML = `
                         <div class="flex justify-between items-start mb-2">
-                            <h3 class="font-bold text-lg text-slate-800">${project.name}</h3>
+                            <h3 class="font-bold text-lg text-slate-800">${esc(project.name)}</h3>
                             <span class="text-xs font-semibold bg-slate-100 text-slate-600 px-2 py-1 rounded-full">${project.participants.length} pers.</span>
                         </div>
                         <div class="flex justify-between items-end">
@@ -468,9 +547,9 @@
                             ${transactions.map(t => `
                                 <div class="flex items-center justify-between gap-3">
                                     <p class="text-sm leading-tight">
-                                        <span class="font-bold text-rose-300">${t.from}</span>
+                                        <span class="font-bold text-rose-300">${esc(t.from)}</span>
                                         <span class="text-slate-400"> paga a </span>
-                                        <span class="font-bold text-emerald-300">${t.to}</span>
+                                        <span class="font-bold text-emerald-300">${esc(t.to)}</span>
                                     </p>
                                     <p class="font-bold text-base whitespace-nowrap">${formatCurrency(t.amount)}</p>
                                 </div>
@@ -505,7 +584,7 @@
             const partBar = document.createElement('div');
             partBar.className = 'flex items-center justify-between mb-6';
             partBar.innerHTML = `
-                <p class="text-xs text-slate-500"><b>${project.participants.length}</b> participantes: ${project.participants.join(', ')}</p>
+                <p class="text-xs text-slate-500"><b>${project.participants.length}</b> participantes: ${esc(project.participants.join(', '))}</p>
                 <button onclick="showParticipantsModal()" class="text-xs font-semibold text-blue-600 hover:text-blue-700 whitespace-nowrap ml-3">Editar</button>
             `;
             container.appendChild(partBar);
@@ -546,10 +625,10 @@
             const sortedExpenses = [...project.expenses].sort((a, b) => new Date(b.date) - new Date(a.date));
             
             container.innerHTML = sortedExpenses.map(exp => `
-                <div onclick="showEditExpenseModal('${exp.id}')" class="flex items-center justify-between py-4 border-b border-slate-100 -mx-2 px-2 rounded-xl cursor-pointer hover:bg-slate-50 active:scale-[0.99] transition-all">
+                <div onclick="showEditExpenseModal(${jsArg(exp.id)})" class="flex items-center justify-between py-4 border-b border-slate-100 -mx-2 px-2 rounded-xl cursor-pointer hover:bg-slate-50 active:scale-[0.99] transition-all">
                     <div class="flex-grow">
-                        <p class="font-semibold text-slate-800">${exp.concept}</p>
-                        <p class="text-xs text-slate-500">${new Date(exp.date).toLocaleDateString()} · Pagó <b>${exp.paidBy}</b></p>
+                        <p class="font-semibold text-slate-800">${esc(exp.concept)}</p>
+                        <p class="text-xs text-slate-500">${esc(new Date(exp.date).toLocaleDateString())} · Pagó <b>${esc(exp.paidBy)}</b></p>
                     </div>
                     <div class="flex items-center gap-2">
                         <div class="text-right">
@@ -568,7 +647,7 @@
             const { balances, transactions } = calculateBalances(project);
 
             // Cuánto ha pagado cada uno y cuánto le corresponde
-            const paid = {}, share = {};
+            const paid = Object.create(null), share = Object.create(null);
             project.participants.forEach(p => { paid[p] = 0; share[p] = 0; });
             project.expenses.forEach(exp => {
                 if (!(exp.paidBy in paid)) paid[exp.paidBy] = 0;
@@ -583,10 +662,10 @@
                 <div class="space-y-3 mb-6">
                     ${transactions.map(t => `
                         <div class="bg-slate-50 p-4 rounded-xl flex items-center gap-3">
-                            <div class="w-9 h-9 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center font-bold flex-shrink-0">${t.from[0].toUpperCase()}</div>
+                            <div class="w-9 h-9 bg-rose-100 text-rose-600 rounded-full flex items-center justify-center font-bold flex-shrink-0">${esc(t.from[0].toUpperCase())}</div>
                             <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4 text-slate-300 flex-shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M14 5l7 7m0 0l-7 7m7-7H3"/></svg>
-                            <div class="w-9 h-9 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center font-bold flex-shrink-0">${t.to[0].toUpperCase()}</div>
-                            <div class="flex-grow"><p class="text-sm text-slate-700"><b>${t.from}</b> paga a <b>${t.to}</b></p></div>
+                            <div class="w-9 h-9 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center font-bold flex-shrink-0">${esc(t.to[0].toUpperCase())}</div>
+                            <div class="flex-grow"><p class="text-sm text-slate-700"><b>${esc(t.from)}</b> paga a <b>${esc(t.to)}</b></p></div>
                             <p class="font-bold text-slate-900 whitespace-nowrap">${formatCurrency(t.amount)}</p>
                         </div>
                     `).join('')}
@@ -608,7 +687,7 @@
                         return `
                             <div class="flex items-center justify-between py-3 border-b border-slate-100">
                                 <div>
-                                    <p class="font-semibold text-slate-800">${name}</p>
+                                    <p class="font-semibold text-slate-800">${esc(name)}</p>
                                     <p class="text-[11px] text-slate-500">Pagó ${formatCurrency(paid[name]||0)} · Le toca ${formatCurrency(share[name]||0)}</p>
                                 </div>
                                 <p class="text-sm">${estado}</p>
@@ -733,22 +812,22 @@
                     <div class="grid grid-cols-2 gap-3">
                         <div class="col-span-2">
                             <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Concepto</label>
-                            <input type="text" id="e-concept" value="${isEdit ? expense.concept : ''}" placeholder="Ej: Alquiler, Cena..." class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3">
+                            <input type="text" id="e-concept" value="${isEdit ? esc(expense.concept) : ''}" placeholder="Ej: Alquiler, Cena..." class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3">
                         </div>
                         <div>
                             <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Cuantía (€)</label>
-                            <input type="number" id="e-amount" value="${isEdit ? expense.amount : ''}" step="0.01" placeholder="0.00" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3">
+                            <input type="number" id="e-amount" value="${isEdit ? esc(expense.amount) : ''}" step="0.01" placeholder="0.00" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3">
                         </div>
                         <div>
                             <label class="block text-xs font-bold text-slate-500 uppercase mb-1">Fecha</label>
-                            <input type="date" id="e-date" value="${isEdit ? expense.date : today}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3">
+                            <input type="date" id="e-date" value="${isEdit ? esc(expense.date) : today}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3">
                         </div>
                     </div>
                     
                     <div>
                         <label class="block text-xs font-bold text-slate-500 uppercase mb-1">¿Quién pagó?</label>
                         <select id="e-paidBy" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3">
-                            ${project.participants.map(p => `<option value="${p}" ${isEdit && expense.paidBy === p ? 'selected' : ''}>${p}</option>`).join('')}
+                            ${project.participants.map(p => `<option value="${esc(p)}" ${isEdit && expense.paidBy === p ? 'selected' : ''}>${esc(p)}</option>`).join('')}
                         </select>
                     </div>
 
@@ -762,8 +841,8 @@
                             <div id="split-checkboxes" class="pl-4 space-y-2">
                                 ${project.participants.map(p => `
                                     <label class="flex items-center gap-3 p-1 cursor-pointer">
-                                        <input type="checkbox" name="splitAmong" value="${p}" ${isEdit ? (expense.splitAmong.includes(p) ? 'checked' : '') : 'checked'} class="w-5 h-5 accent-blue-600">
-                                        <span class="text-sm">${p}</span>
+                                        <input type="checkbox" name="splitAmong" value="${esc(p)}" ${isEdit ? (expense.splitAmong.includes(p) ? 'checked' : '') : 'checked'} class="w-5 h-5 accent-blue-600">
+                                        <span class="text-sm">${esc(p)}</span>
                                     </label>
                                 `).join('')}
                             </div>
@@ -772,9 +851,9 @@
 
                     <div class="flex gap-3 mt-6">
                         ${isEdit ? `
-                            <button onclick="deleteExpense('${expense.id}')" class="flex-1 bg-rose-50 text-rose-600 font-bold p-4 rounded-xl hover:bg-rose-100 active:scale-95 transition-all">Eliminar</button>
+                            <button onclick="deleteExpense(${jsArg(expense.id)})" class="flex-1 bg-rose-50 text-rose-600 font-bold p-4 rounded-xl hover:bg-rose-100 active:scale-95 transition-all">Eliminar</button>
                         ` : ''}
-                        <button onclick="${isEdit ? `updateExpense('${expense.id}')` : 'addExpense()'}" class="flex-[2] bg-blue-600 text-white font-bold p-4 rounded-xl hover:bg-blue-700 active:scale-95 transition-all">
+                        <button onclick="${isEdit ? `updateExpense(${jsArg(expense.id)})` : 'addExpense()'}" class="flex-[2] bg-blue-600 text-white font-bold p-4 rounded-xl hover:bg-blue-700 active:scale-95 transition-all">
                             ${isEdit ? 'Guardar Cambios' : 'Registrar Gasto'}
                         </button>
                     </div>
@@ -898,13 +977,13 @@
                 <button onclick="closeModal()" class="text-slate-400"><svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg></button>
             </div>
             <p class="text-sm text-slate-500 mb-4">${isShort ? 'Mándale este <b>enlace</b> a tu compañero. Al abrirlo tendrá el viaje y, desde ahí, los gastos de los dos se sincronizan solos.' : 'Enlace con los datos dentro. Al abrirlo, tu compañero recibe el viaje tal como está ahora (sin sincronización automática).'}</p>
-            <textarea id="export-code" readonly rows="${isShort ? 2 : 4}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 ${isShort ? 'text-sm' : 'text-xs'} text-slate-700 font-mono no-scrollbar mb-4" onclick="this.select()">${code}</textarea>
+            <textarea id="export-code" readonly rows="${isShort ? 2 : 4}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 ${isShort ? 'text-sm' : 'text-xs'} text-slate-700 font-mono no-scrollbar mb-4" onclick="this.select()">${esc(code)}</textarea>
             <div class="grid grid-cols-2 gap-3">
                 <button onclick="copyExportCode()" class="flex items-center justify-center gap-2 bg-slate-100 text-slate-700 font-bold p-4 rounded-xl hover:bg-slate-200 active:scale-95 transition-all">
                     <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z" /></svg>
                     Copiar
                 </button>
-                <button onclick='shareTrip(${JSON.stringify(code)})' class="flex items-center justify-center gap-2 bg-blue-600 text-white font-bold p-4 rounded-xl hover:bg-blue-700 active:scale-95 transition-all">
+                <button onclick="shareTrip(${jsArg(code)})" class="flex items-center justify-center gap-2 bg-blue-600 text-white font-bold p-4 rounded-xl hover:bg-blue-700 active:scale-95 transition-all">
                     <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8.684 13.342C8.886 12.938 9 12.482 9 12c0-.482-.114-.938-.316-1.342m0 2.684a3 3 0 110-2.684m0 2.684l6.632 3.316m-6.632-6l6.632-3.316m0 0a3 3 0 105.367-2.684 3 3 0 00-5.367 2.684zm0 9.316a3 3 0 105.368 2.684 3 3 0 00-5.368-2.684z" /></svg>
                     Compartir
                 </button>
@@ -924,7 +1003,7 @@
         const joinErrorHtml = (msg) => `
             <h2 class="text-xl font-bold text-slate-800 mb-3">No se pudo cargar el viaje</h2>
             <p class="text-sm text-slate-500 mb-2">Comprueba que tienes internet y pulsa reintentar.</p>
-            <p class="text-xs text-slate-400 font-mono mb-4 break-all">Detalle: ${msg}</p>
+            <p class="text-xs text-slate-400 font-mono mb-4 break-all">Detalle: ${esc(msg)}</p>
             <button onclick="joinFromLink()" class="w-full bg-blue-600 text-white font-bold p-4 rounded-xl active:scale-95 transition-all mb-2">Reintentar</button>
             <button onclick="localStorage.removeItem('splitit_pending_join'); closeModal()" class="w-full text-center text-sm font-semibold text-slate-400 p-2">Cancelar</button>`;
         const joinFromLink = async () => {
@@ -947,10 +1026,19 @@
             showModal(generatingHtml());
             try {
                 if (cloudOn()) {
-                    if (!project.cloudKey) { project.cloudKey = await window.cloud.create(JSON.stringify(buildCompact(project))); saveLocal(); }
+                    if (!project.cloudKey) {
+                        // Viaje nuevo en la nube: se cifra con una llave que solo viaja en el enlace
+                        const ck = newCryptoKey();
+                        project.cloudKey = await window.cloud.create(await serializeRemote(project, ck));
+                        project.cryptoKey = ck;
+                        saveLocal();
+                    }
                     await pushCloud(project);
                     watchProject(project.cloudKey);
-                    showModal(exportResultHtml(joinLink('SYNC:' + slugify(project.name) + '.' + project.cloudKey), true));
+                    const code = project.cryptoKey
+                        ? 'SYNC2:' + slugify(project.name) + '.' + project.cloudKey + '.' + project.cryptoKey
+                        : 'SYNC:' + slugify(project.name) + '.' + project.cloudKey; // viajes antiguos, sin cifrar
+                    showModal(exportResultHtml(joinLink(code), true));
                     return;
                 }
                 const code = await uploadTrip(project);
@@ -983,7 +1071,7 @@
             if (navigator.share) {
                 navigator.share({ title: 'Split it', text: 'Únete a mi viaje en Split it:', url: code }).catch(() => {});
             } else {
-                window.open('https://wa.me/?text=' + encodeURIComponent('Únete a mi viaje en Split it: ' + code), '_blank');
+                window.open('https://wa.me/?text=' + encodeURIComponent('Únete a mi viaje en Split it: ' + code), '_blank', 'noopener');
             }
         };
 
@@ -1008,14 +1096,19 @@
             if (linkM) return importTripCode(decodeURIComponent(linkM[1]), fromLink);
             let incoming;
             try {
-                if (raw.startsWith('SYNC:')) {
+                if (raw.startsWith('SYNC:') || raw.startsWith('SYNC2:')) {
                     if (!cloudOn()) throw new Error('sin nube');
-                    const key = raw.slice(5).split('.').pop();
+                    const enc = raw.startsWith('SYNC2:');
+                    const parts = raw.slice(enc ? 6 : 5).split('.');
+                    const ck = enc ? parts.pop() : null;
+                    const key = parts.pop();
+                    if (!/^[A-Za-z0-9_-]{1,80}$/.test(key || '') || (enc && !/^[A-Za-z0-9_-]{43}$/.test(ck || ''))) throw new Error('enlace incompleto');
                     await window.cloud.ready;
                     const txt = await window.cloud.get(key);
                     if (!txt) throw new Error('no existe');
-                    incoming = parseRemote(txt);
+                    incoming = await parseRemote(txt, ck);
                     incoming.cloudKey = key;
+                    if (ck) incoming.cryptoKey = ck;
                 } else if (raw.startsWith('SPLITIT1:') || raw.startsWith('SPLITIT2:')) {
                     incoming = decodeTrip(raw);
                 } else {
@@ -1039,7 +1132,8 @@
             } else {
                 const local = normalizeProject(state.projects[localIndex]);
                 const { merged, added } = mergeProjects(local, incoming);
-                if (incoming.cloudKey) merged.cloudKey = incoming.cloudKey;
+                if (incoming.cloudKey) keepCloud(merged, incoming);
+                else if (local.cloudKey) keepCloud(merged, local);
                 state.projects[localIndex] = merged;
                 saveState(); closeModal(); setView('project-detail', merged.id);
                 if (merged.cloudKey) watchProject(merged.cloudKey);
@@ -1061,10 +1155,10 @@
                 <div class="space-y-2 mb-4 max-h-[40vh] overflow-y-auto no-scrollbar">
                     ${project.participants.map(p => `
                         <div class="flex items-center justify-between bg-slate-50 rounded-xl px-4 py-3">
-                            <span class="text-sm font-medium text-slate-700">${p}</span>
+                            <span class="text-sm font-medium text-slate-700">${esc(p)}</span>
                             ${usedNames.has(p)
                                 ? `<span class="text-[10px] text-slate-400">con gastos</span>`
-                                : `<button onclick="removeParticipant('${p.replace(/'/g, "\\'")}')" class="text-rose-500 hover:text-rose-600 p-1"><svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg></button>`
+                                : `<button onclick="removeParticipant(${jsArg(p)})" class="text-rose-500 hover:text-rose-600 p-1"><svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg></button>`
                             }
                         </div>
                     `).join('')}
