@@ -894,7 +894,7 @@
                 <h2 class="text-xl font-bold text-slate-800">Compartir datos</h2>
                 <button onclick="closeModal()" class="text-slate-400"><svg xmlns="http://www.w3.org/2000/svg" class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12" /></svg></button>
             </div>
-            <p class="text-sm text-slate-500 mb-4">${isShort ? 'Código corto listo. Cópialo o compártelo por WhatsApp.' : 'Código largo (funciona <b>sin internet</b>). Cópialo o compártelo.'}</p>
+            <p class="text-sm text-slate-500 mb-4">${isShort ? 'Mándale este <b>enlace</b> a tu compañero. Al abrirlo tendrá el viaje y, desde ahí, los gastos de los dos se sincronizan solos.' : 'Enlace con los datos dentro. Al abrirlo, tu compañero recibe el viaje tal como está ahora (sin sincronización automática).'}</p>
             <textarea id="export-code" readonly rows="${isShort ? 2 : 4}" class="w-full bg-slate-50 border border-slate-200 rounded-xl p-3 ${isShort ? 'text-sm' : 'text-xs'} text-slate-700 font-mono no-scrollbar mb-4" onclick="this.select()">${code}</textarea>
             <div class="grid grid-cols-2 gap-3">
                 <button onclick="copyExportCode()" class="flex items-center justify-center gap-2 bg-slate-100 text-slate-700 font-bold p-4 rounded-xl hover:bg-slate-200 active:scale-95 transition-all">
@@ -909,6 +909,18 @@
             ${isShort ? '<button onclick="showOfflineCode()" class="w-full text-center text-xs font-semibold text-slate-400 hover:text-slate-600 mt-4">o usar código largo sin conexión</button>' : ''}
         `;
 
+        // Enlace que, al abrirse, une al viaje (el código va tras '#', no llega a ningún servidor)
+        const joinLink = (code) => location.origin + location.pathname + '#unirse=' + encodeURIComponent(code);
+        const joinFromLink = async () => {
+            const m = (location.hash || '').match(/^#unirse=(.+)$/);
+            if (!m) return;
+            const code = decodeURIComponent(m[1]);
+            history.replaceState(null, '', location.pathname + location.search);
+            showToast('Cargando el viaje compartido…');
+            await importTripCode(code);
+        };
+        window.addEventListener('load', () => setTimeout(joinFromLink, 50));
+
         const generateShareCode = async () => {
             const project = state.projects.find(p => p.id === state.currentProjectId);
             showModal(generatingHtml());
@@ -917,20 +929,21 @@
                     if (!project.cloudKey) { project.cloudKey = await window.cloud.create(JSON.stringify(buildCompact(project))); saveLocal(); }
                     await pushCloud(project);
                     watchProject(project.cloudKey);
-                    showModal(exportResultHtml('SYNC:' + slugify(project.name) + '.' + project.cloudKey, true));
+                    showModal(exportResultHtml(joinLink('SYNC:' + slugify(project.name) + '.' + project.cloudKey), true));
                     return;
                 }
                 const code = await uploadTrip(project);
                 showModal(exportResultHtml(code, true));
             } catch (e) {
-                showToast('Sin conexión o servicio no disponible. Te doy el código largo.', 'error');
-                showModal(exportResultHtml(encodeTrip(project), false));
+                console.error(e);
+                showToast('La nube no respondió (' + (e && e.message || 'error') + '). Te doy un enlace con los datos dentro, sin sincronización automática.', 'error');
+                showModal(exportResultHtml(joinLink(encodeTrip(project)), false));
             }
         };
 
         const showOfflineCode = () => {
             const project = state.projects.find(p => p.id === state.currentProjectId);
-            showModal(exportResultHtml(encodeTrip(project), false));
+            showModal(exportResultHtml(joinLink(encodeTrip(project)), false));
         };
 
         const copyExportCode = () => {
@@ -947,9 +960,9 @@
 
         const shareTrip = (code) => {
             if (navigator.share) {
-                navigator.share({ title: 'SplitIt · viaje compartido', text: code }).catch(() => {});
+                navigator.share({ title: 'Split it', text: 'Únete a mi viaje en Split it:', url: code }).catch(() => {});
             } else {
-                window.open('https://wa.me/?text=' + encodeURIComponent(code), '_blank');
+                window.open('https://wa.me/?text=' + encodeURIComponent('Únete a mi viaje en Split it: ' + code), '_blank');
             }
         };
 
@@ -967,9 +980,11 @@
             showModal(html);
         };
 
-        const importTripCode = async () => {
-            const raw = (document.getElementById('import-code').value || '').trim();
+        const importTripCode = async (codeArg) => {
+            const raw = (typeof codeArg === 'string' ? codeArg : (document.getElementById('import-code').value || '')).trim();
             if (!raw) { showToast('Pega un código primero', 'error'); return; }
+            const linkM = raw.match(/#unirse=(.+)$/);
+            if (linkM) { await importTripCode(decodeURIComponent(linkM[1])); return; }
             let incoming;
             try {
                 if (raw.startsWith('SYNC:')) {
@@ -988,7 +1003,8 @@
                 }
                 if (!incoming || !incoming.id || !Array.isArray(incoming.expenses)) throw new Error('formato');
             } catch (e) {
-                showToast('No se pudo importar (¿mal escrito, sin internet o caducado?)', 'error');
+                console.error(e);
+                showToast('No se pudo cargar el viaje (' + (e && e.message || 'error') + '). Revisa la conexión y vuelve a abrir el enlace.', 'error');
                 return;
             }
             const localIndex = state.projects.findIndex(p => p.id === incoming.id);
