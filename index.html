@@ -910,14 +910,32 @@
         `;
 
         // Enlace que, al abrirse, une al viaje (el código va tras '#', no llega a ningún servidor)
-        const joinLink = (code) => location.origin + location.pathname + '#unirse=' + encodeURIComponent(code);
+        // Va en ?unirse= (sobrevive mejor a WhatsApp y evita servir una versión vieja de caché).
+        const joinLink = (code) => location.origin + location.pathname + '?unirse=' + encodeURIComponent(code);
+        const codeFromUrl = () => {
+            const q = new URLSearchParams(location.search).get('unirse');
+            if (q) return q;
+            const m = (location.hash || '').match(/unirse=([^&]+)/);
+            return m ? decodeURIComponent(m[1]) : null;
+        };
+        const joinErrorHtml = (msg) => `
+            <h2 class="text-xl font-bold text-slate-800 mb-3">No se pudo cargar el viaje</h2>
+            <p class="text-sm text-slate-500 mb-2">Comprueba que tienes internet y pulsa reintentar.</p>
+            <p class="text-xs text-slate-400 font-mono mb-4 break-all">Detalle: ${msg}</p>
+            <button onclick="joinFromLink()" class="w-full bg-blue-600 text-white font-bold p-4 rounded-xl active:scale-95 transition-all mb-2">Reintentar</button>
+            <button onclick="localStorage.removeItem('splitit_pending_join'); closeModal()" class="w-full text-center text-sm font-semibold text-slate-400 p-2">Cancelar</button>`;
         const joinFromLink = async () => {
-            const m = (location.hash || '').match(/^#unirse=(.+)$/);
-            if (!m) return;
-            const code = decodeURIComponent(m[1]);
-            history.replaceState(null, '', location.pathname + location.search);
+            const fromUrl = codeFromUrl();
+            if (fromUrl) {
+                localStorage.setItem('splitit_pending_join', fromUrl);
+                history.replaceState(null, '', location.pathname);
+            }
+            const code = localStorage.getItem('splitit_pending_join');
+            if (!code) return;
             showToast('Cargando el viaje compartido…');
-            await importTripCode(code);
+            const res = await importTripCode(code, true);
+            if (res === true) localStorage.removeItem('splitit_pending_join');
+            else showModal(joinErrorHtml(res || 'error'));
         };
         window.addEventListener('load', () => setTimeout(joinFromLink, 50));
 
@@ -980,11 +998,11 @@
             showModal(html);
         };
 
-        const importTripCode = async (codeArg) => {
+        const importTripCode = async (codeArg, fromLink) => {
             const raw = (typeof codeArg === 'string' ? codeArg : (document.getElementById('import-code').value || '')).trim();
             if (!raw) { showToast('Pega un código primero', 'error'); return; }
-            const linkM = raw.match(/#unirse=(.+)$/);
-            if (linkM) { await importTripCode(decodeURIComponent(linkM[1])); return; }
+            const linkM = raw.match(/[?#&]unirse=([^&#\s]+)/);
+            if (linkM) return importTripCode(decodeURIComponent(linkM[1]), fromLink);
             let incoming;
             try {
                 if (raw.startsWith('SYNC:')) {
@@ -1004,7 +1022,9 @@
                 if (!incoming || !incoming.id || !Array.isArray(incoming.expenses)) throw new Error('formato');
             } catch (e) {
                 console.error(e);
-                showToast('No se pudo cargar el viaje (' + (e && e.message || 'error') + '). Revisa la conexión y vuelve a abrir el enlace.', 'error');
+                const msg = (e && e.message) || 'error';
+                if (fromLink) return msg;
+                showToast('No se pudo cargar el viaje (' + msg + '). Revisa la conexión y vuelve a intentarlo.', 'error');
                 return;
             }
             const localIndex = state.projects.findIndex(p => p.id === incoming.id);
@@ -1021,7 +1041,7 @@
                 saveState(); closeModal(); setView('project-detail', merged.id);
                 if (merged.cloudKey) watchProject(merged.cloudKey);
                 showToast(added > 0 ? `${added} gasto(s) nuevo(s) añadido(s)` : 'Viaje actualizado');
-            }
+            }            return true;
         };
 
         // --- Modal: Participantes ---
