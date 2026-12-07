@@ -466,6 +466,7 @@
                     </button>
                 `;
                 renderProjectList(main, navArea);
+                try { main.insertAdjacentHTML('afterbegin', installButtonHtml()); } catch (e) { /* aún cargando */ }
             } else if (state.view === 'project-detail') {
                 const project = state.projects.find(p => p.id === state.currentProjectId);
                 headerTitle.innerText = project.name;
@@ -1200,28 +1201,71 @@
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
         }
-        (() => {
-            const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
-            if (standalone || localStorage.getItem('splitit_install_hidden')) return;
-            const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-            let deferred = null;
-            const banner = (html) => {
-                if (document.getElementById('install-banner')) return;
-                const el = document.createElement('div');
-                el.id = 'install-banner';
-                el.className = 'fixed top-3 left-1/2 -translate-x-1/2 w-[92%] max-w-md bg-blue-600 text-white rounded-2xl shadow-xl p-4 z-[55] flex items-center gap-3';
-                el.innerHTML = html + '<button id="install-close" class="text-white/80 text-2xl leading-none px-1" aria-label="Cerrar">×</button>';
-                document.body.appendChild(el);
-                document.getElementById('install-close').onclick = () => { localStorage.setItem('splitit_install_hidden', '1'); el.remove(); };
-                const btn = document.getElementById('install-btn');
-                if (btn) btn.onclick = async () => { el.remove(); if (deferred) { deferred.prompt(); await deferred.userChoice; deferred = null; } };
-            };
-            window.addEventListener('beforeinstallprompt', (e) => {
-                e.preventDefault(); deferred = e;
-                banner('<div class="flex-1 text-sm"><b>Instala Split it</b><br>Tenla como una app más en tu móvil.</div><button id="install-btn" class="bg-white text-blue-700 font-bold text-sm px-4 py-2 rounded-xl">Instalar</button>');
-            });
-            if (isIOS) setTimeout(() => banner('<div class="flex-1 text-sm"><b>Instala Split it</b><br>En Safari, pulsa <b>Compartir</b> y luego <b>Añadir a pantalla de inicio</b>.</div>'), 1500);
-        })();
+        // Instalar: botón fijo en "Mis grupos" + aviso. Un toque en Android/Chrome; guía visual en iPhone;
+        // si se abre dentro de WhatsApp/Instagram/Facebook, pide abrirla en el navegador de verdad.
+        const UA = navigator.userAgent || '';
+        const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+        const isIOS = /iphone|ipad|ipod/i.test(UA) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+        const isAndroid = /android/i.test(UA);
+        const inAppBrowser = /FBAN|FBAV|FB_IAB|Instagram|WhatsApp|Line\/|Telegram|Snapchat|TikTok|; wv\)/i.test(UA) || (isIOS && !/Safari\//.test(UA) && !/CriOS|FxiOS|EdgiOS/.test(UA));
+        let deferredInstall = null;
+        window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); deferredInstall = e; render(); });
+        window.addEventListener('appinstalled', () => { deferredInstall = null; closeModal(); showToast('¡Split it instalada! Ya la tienes en tu pantalla de inicio.'); render(); });
+        const canShowInstall = () => !isStandalone();
+        const appUrl = () => location.origin + location.pathname;
+        const stepHtml = (n, html) => `<div class="flex items-start gap-3 mb-3"><span class="rounded-full bg-blue-600 text-white text-sm font-bold flex items-center justify-center" style="flex:none;width:28px;height:28px">${n}</span><p class="text-sm text-slate-700" style="padding-top:4px">${html}</p></div>`;
+        const installModalHtml = () => {
+            let body;
+            if (inAppBrowser && isAndroid) {
+                const intent = 'intent://' + location.host + location.pathname + '#Intent;scheme=https;package=com.android.chrome;S.browser_fallback_url=' + encodeURIComponent(appUrl()) + ';end';
+                body = `<p class="text-sm text-slate-500 mb-4">Estás dentro de otra app (WhatsApp, Instagram…). Para instalar Split it hay que abrirla en Chrome.</p>
+                    <a href="${intent}" class="block w-full text-center bg-blue-600 text-white font-bold p-4 rounded-xl mb-3">Abrir en Chrome</a>
+                    <p class="text-xs text-slate-400">Allí te saldrá el botón <b>Instalar</b>.</p>`;
+            } else if (inAppBrowser && isIOS) {
+                body = `<p class="text-sm text-slate-500 mb-4">Estás dentro de otra app (WhatsApp, Instagram…). Para instalar Split it hay que abrirla en Safari.</p>
+                    ${stepHtml(1, 'Pulsa los <b>tres puntos</b> o el icono de <b>brújula</b> y elige <b>Abrir en Safari</b>.')}
+                    ${stepHtml(2, 'En Safari, vuelve a pulsar <b>Instalar app</b>.')}
+                    <button onclick="copyAppLink()" class="w-full bg-slate-100 text-slate-700 font-bold p-4 rounded-xl mt-2">Copiar enlace (para pegarlo en Safari)</button>`;
+            } else if (isIOS) {
+                body = `<p class="text-sm text-slate-500 mb-4">En iPhone se instala desde Safari así:</p>
+                    ${stepHtml(1, 'Pulsa el botón <b>Compartir</b> <span class="inline-block align-middle">' + '<svg class="h-5 w-5 inline text-blue-600" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 3v12m0-12l-4 4m4-4l4 4M5 13v6a2 2 0 002 2h10a2 2 0 002-2v-6"/></svg>' + '</span> (abajo en el centro, o arriba en iPad).')}
+                    ${stepHtml(2, 'Desliza y elige <b>Añadir a pantalla de inicio</b>.')}
+                    ${stepHtml(3, 'Pulsa <b>Añadir</b>. Ya tienes el icono de Split it.')}`;
+            } else {
+                body = `<p class="text-sm text-slate-500 mb-4">Tu navegador no ha ofrecido la instalación automática todavía. Hazlo así:</p>
+                    ${stepHtml(1, 'Abre el menú del navegador (<b>⋮</b> arriba a la derecha).')}
+                    ${stepHtml(2, 'Elige <b>Instalar app</b> o <b>Añadir a pantalla de inicio</b>.')}
+                    <p class="text-xs text-slate-400 mt-2">Si no aparece, abre la web en Chrome.</p>`;
+            }
+            return `<div class="flex justify-between items-center mb-4"><h2 class="text-xl font-bold text-slate-800">Instalar Split it</h2>
+                <button onclick="closeModal()" class="text-slate-400 text-2xl leading-none" aria-label="Cerrar">×</button></div>${body}`;
+        };
+        const copyAppLink = () => {
+            const url = appUrl();
+            (navigator.clipboard ? navigator.clipboard.writeText(url) : Promise.reject()).then(() => showToast('Enlace copiado. Pégalo en Safari.')).catch(() => showToast(url));
+        };
+        const installApp = async () => {
+            if (deferredInstall) {
+                const ev = deferredInstall; deferredInstall = null;
+                ev.prompt();
+                try { await ev.userChoice; } catch (e) {}
+                render();
+                return;
+            }
+            showModal(installModalHtml());
+        };
+        const installButtonHtml = () => canShowInstall() ? `
+            <button onclick="installApp()" class="w-full flex items-center justify-center gap-2 font-bold p-3 rounded-xl mb-4 border active:scale-95 transition-all" style="background:#eff6ff;color:#1d4ed8;border-color:#bfdbfe">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M12 4v12m0 0l-4-4m4 4l4-4M5 20h14"/></svg>
+                Instalar app en el móvil
+            </button>` : '';
+        // Dentro de WhatsApp & co., avisar nada más entrar (una vez por sesión)
+        window.addEventListener('load', () => {
+            if (inAppBrowser && !isStandalone() && !sessionStorage.getItem('splitit_inapp_seen')) {
+                sessionStorage.setItem('splitit_inapp_seen', '1');
+                setTimeout(() => { if (document.getElementById('modal-container').classList.contains('hidden')) showModal(installModalHtml()); }, 1200);
+            }
+        });
     </script>
 </body>
 </html>
